@@ -78,7 +78,12 @@ function trust_region_reflective(
         @timeit to "C" C = dv .* g
         # Always include the Coleman-Li derivative term (C .* x) in the scaled Hessian,
         # as it regularizes the quadratic model to account for the nonlinear scaling.
-        H_scaled = x -> (D .* (H * (D .* x))) + (C .* x)
+        H_scaled = function (x)
+            Hx = H * (D .* x)
+            # One fused broadcast for the scaling and the Coleman-Li term: at 2.5 × 10^7
+            # unknowns each temporary is 100 MB, and this runs on every Hessian product.
+            return @. D * Hx + C * x
+        end
         P = build_steihaug_preconditioner(H⁻¹_approx, D)
 
         step_accepted = false

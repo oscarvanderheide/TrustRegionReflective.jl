@@ -152,9 +152,16 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
     tol = η * norm(g)
     # @info "        Current error tolerance for Steihaug is $(tol)")
     # @info "        Current trust radius is $(Δ)", )
-    # Initialize things for CG algorithm
+    # Initialize things for CG algorithm. The residual and the search direction are updated
+    # in place below, so the residual starts as a copy rather than as `g` itself.
+    #
+    # The updates deliberately stay two kernels each — the scaled vector into `scratch`, then
+    # the sum — rather than one fused broadcast: on a GPU the fused `a * b + c` contracts to
+    # an FMA and the iterates drift from the unfused arithmetic by an ulp, which a
+    # convergence test at the Float32 limit can turn into a different exit branch.
     z = zero(g)
-    r = g
+    r = copy(g)
+    scratch = similar(g)
 
     Y = P(r)
     d = -Y
@@ -214,7 +221,9 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
         end
 
         α = (r' * Y) / dHd
-        z_new = z + α * d
+        # Fresh: every iterate is stored in `steps`.
+        z_new = α * d
+        z_new .+= z
         norm_z_new = norm(z_new)
 
         if norm_z_new > Δ
@@ -226,7 +235,13 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
             break
         end
 
-        r_new = r + α * Hd
+        # The guard below wants `Y' * r` and ‖Y‖ from before this update (with an identity
+        # preconditioner `Y` *is* `r`), so both are taken first. The update itself is in
+        # place: the previous residual is not needed afterwards.
+        Yr = Y' * r
+        norm_Y = norm(Y)
+        scratch .= α .* Hd
+        r_new = r .+= scratch
         norm_r_new = norm(r_new)
 
         if norm_r_new <= tol
@@ -241,18 +256,20 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
         # This can happen when the preconditioner maps the residual to near-zero.
         # Scaled by ‖Y‖‖r‖ for the same reason as the curvature test above: the bare
         # comparison measures how short the vectors are, not how close to orthogonal.
-        Yr = Y' * r
-        if abs(Yr) <= ϵ * norm(Y) * norm(r)
+        if abs(Yr) <= ϵ * norm_Y * norm_r
             @info "        Steihaug-CG: Y'*r ≈ 0, terminating to avoid NaN in β"
             push!(steps, z_new)
             push!(step_norms, norm_z_new)
             break
         end
         β = (Y_new' * r_new) / Yr
-        d_new = -Y_new + β * d
+        # In place as well: `Hd` was taken from the previous direction already.
+        scratch .= β .* d
+        d_new = d .= scratch .- Y_new
 
         # Prepare for next iteration
         r = r_new
+        norm_r = norm_r_new
         d = d_new
         z = z_new
         Y = Y_new

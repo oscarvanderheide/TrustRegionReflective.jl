@@ -18,8 +18,11 @@ function all_within_bounds(x::T, LB::T, UB::T, tol=0.0) where {T<:AbstractVector
         error("    all_within_bounds: Lengths of x, LB, and UB do not match")
     end
 
-    # Check with tolerance
-    return all((x .>= LB .- tol) .& (x .<= UB .+ tol))
+    # One reduction rather than five broadcast temporaries: with a Float64 `tol` the
+    # broadcasts also promoted every Float32 bound to a fresh Float64 array.
+    tolerance = convert(eltype(x), tol)
+    return mapreduce((xi, lb, ub) -> (xi >= lb - tolerance) & (xi <= ub + tolerance), &,
+        x, LB, UB; init=true)
 end
 
 """
@@ -230,7 +233,11 @@ end
 
 function build_steihaug_preconditioner(H⁻¹_approx, D)
     D⁻¹ = map(d -> iszero(d) ? zero(d) : inv(d), D)
-    return y -> D⁻¹ .* (H⁻¹_approx * (D⁻¹ .* y))
+    return function (y)
+        # The product is a fresh vector, so the outer scaling can go in place.
+        preconditioned = H⁻¹_approx * (D⁻¹ .* y)
+        return preconditioned .*= D⁻¹
+    end
 end
 
 """
@@ -267,24 +274,15 @@ function coleman_li_scaling_factors(x::T, g::T, LB::T, UB::T) where {T<:Abstract
         end
     end
 
-    # Initialize the scaling factors to 1
-    v = similar(x)
-    v .= 1
-
-    # Mask that selects parameters for which g is negative (step towards upper bound)
-    # Use strict inequality so that g=0 keeps v=1 (matching scipy)
-    mask⁺ = (g .< 0) .& (UB .< Inf)
-    # g and UB are ComponentVectors, having mask as ComponentVector gives issues for some reason so we convert it to a regular vector with `parent`
-    mask⁺ = parent(mask⁺)
-    # Set scaling factors to the distance to the upper bound for these parameters
-    v[mask⁺] = UB[mask⁺] - x[mask⁺]
-
-    # Mask that selects parameters for which g is positive (step towards lower bound)
-    mask⁻ = (g .> 0) .& (LB .> -Inf)
-    # g and LB are ComponentVectors, having mask as ComponentVector gives issues for some reason so we convert it to a regular vector with `parent`
-    mask⁻ = parent(mask⁻)
-    # Set scaling factors to the distance to the lower bound for these parameters
-    v[mask⁻] = x[mask⁻] - LB[mask⁻]
+    # Parameters whose gradient points at a finite upper bound get the distance to that bound,
+    # those pointing at a finite lower bound the distance to it, and the rest 1. Strict
+    # inequalities so that g = 0 keeps v = 1 (matching scipy); the two cases exclude each other.
+    #
+    # Two fused broadcasts rather than logical indexing: on a GPU every `v[mask] = ...` is a
+    # `findall` over the mask plus a gather or scatter, and at 2.5 × 10^7 unknowns the eight
+    # of them cost a quarter of a second per iteration.
+    one_ = one(eltype(x))
+    v = @. ifelse((g < 0) & (UB < Inf), UB - x, ifelse((g > 0) & (LB > -Inf), x - LB, one_))
 
     # Check if any of the distances are negative
     if any(v .< 0)
@@ -292,10 +290,7 @@ function coleman_li_scaling_factors(x::T, g::T, LB::T, UB::T) where {T<:Abstract
     end
 
     # Compute the partial derivatives of the distances
-    dv = similar(v)
-    dv .= 0
-    dv[mask⁺] .= -1
-    dv[mask⁻] .= 1
+    dv = @. ifelse((g < 0) & (UB < Inf), -one_, ifelse((g > 0) & (LB > -Inf), one_, zero(one_)))
 
     return v, dv
 end
@@ -563,7 +558,7 @@ function compute_reflected_step(
     boundary_step_hat = p_steplength * gn_hat
     # Use a more conservative offset to avoid numerical issues
     safety_offset = sqrt(eps(T))
-    x_boundary = x + (one(T) - safety_offset) * boundary_step  # Safely inside boundary
+    x_boundary = @. x + (one(T) - safety_offset) * boundary_step  # Safely inside boundary
 
     # Compute limits for the reflection step
     _, to_trust = stepsizes_to_bound_trust_region(boundary_step_hat, rf_hat, trust_radius)
