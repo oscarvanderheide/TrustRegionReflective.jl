@@ -26,6 +26,12 @@ applied to the norm of the initial `x0`.
 , `x`, `f`, `r`) at each iteration. This can be memory-intensive.
 - `modified_reduction_for_ratio::Bool`: A boolean flag indicating whether to use a modified
 reduction for the ratio calculation that takes into account the coleman li scaling factors.
+- `ratio_for_chosen_step::Bool`: Whether the actual-to-predicted reduction ratio, and the trust
+radius update it drives, use the step that was actually taken. The default (`false`) keeps the
+historical behaviour of rating the Steihaug step instead, even when the bounds made the solver
+take a reflected or shortened step: that step predicts at least as much reduction as the one
+taken, so the ratio is underestimated and the radius shrinks earlier than the model deserves.
+`true` matches scipy's `trf_bounds`, which rates the selected step.
 """
 @kwdef struct TRFOptions{T<:Real}
     max_iter_trf::Int = 20
@@ -35,6 +41,14 @@ reduction for the ratio calculation that takes into account the coleman li scali
     init_scale_radius::T = 0.1
     save_every_iter::Bool = false
     modified_reduction_for_ratio::Bool = false
+    ratio_for_chosen_step::Bool = false
+end
+
+# The seven-argument positional form predates `ratio_for_chosen_step`.
+function TRFOptions(max_iter_trf::Int, max_iter_steihaug::Int, tol_steihaug::T, tol_convergence::T,
+    init_scale_radius::T, save_every_iter::Bool, modified_reduction_for_ratio::Bool) where {T<:Real}
+    return TRFOptions{T}(max_iter_trf, max_iter_steihaug, tol_steihaug, tol_convergence,
+        init_scale_radius, save_every_iter, modified_reduction_for_ratio, false)
 end
 
 """

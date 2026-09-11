@@ -110,7 +110,10 @@ function trust_region_reflective(
             theta = (isnan(vg_norm) ? 0.995 : max(0.995, 1 - vg_norm)) |> eltype(x)
             @info "Choose step"
 
-            @timeit to "Choose step" step, step_hat, step_value = choose_step(x, H_scaled, ĝ, s, ŝ, D, Δ, theta, LB, UB)
+            # The step selection returns the scaled Hessian applied to the Steihaug step along
+            # with the step it chose, so the predicted reduction below needs no product of its
+            # own: with `s = D .* ŝ` and `Ĥ ŝ = D .* (H * s) + C .* ŝ`, `s' * H * s = ŝ' * (Ĥ ŝ - C .* ŝ)`.
+            @timeit to "Choose step" step, step_hat, step_value, Ĥstep_hat, Ĥŝ = choose_step(x, H_scaled, ĝ, s, ŝ, D, Δ, theta, LB, UB)
             @timeit to "x_new" x_new = clamp.(x + step, LB, UB)
 
             # Once the proposed update rounds to the current parameters, reducing the
@@ -130,7 +133,13 @@ function trust_region_reflective(
             actual_reduction = f - f_new
 
             # Calculate ratio of actual to predicted reduction
-            ratio = _calculate_ratio(actual_reduction, g, H, s, ŝ, C, options.modified_reduction_for_ratio, to)
+            # The step the model is held to account for: the one actually taken, or — the
+            # historical default — the Steihaug step it was derived from, which predicts more
+            # than a reflected or shortened step can deliver. See `ratio_for_chosen_step`.
+            rated, rated_hat, Ĥrated_hat = options.ratio_for_chosen_step ?
+                (step, step_hat, Ĥstep_hat) : (s, ŝ, Ĥŝ)
+            sHs = rated_hat' * (Ĥrated_hat .- C .* rated_hat)
+            ratio = _calculate_ratio(actual_reduction, g, H, rated, rated_hat, C, options.modified_reduction_for_ratio, to; sHs)
 
             # Determine whether to accept the step
             # Guard: never accept a step that produced NaN in the objective,
@@ -140,7 +149,7 @@ function trust_region_reflective(
                 @info "    Step accepted"
                 step_accepted = true
 
-                @timeit to "Adjust Δ" Δ = adjust_trust_radius(ratio, ŝ, Δ)
+                @timeit to "Adjust Δ" Δ = adjust_trust_radius(ratio, rated_hat, Δ)
 
                 x = x_new
                 f = f_new
