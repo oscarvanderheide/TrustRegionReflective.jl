@@ -1,4 +1,19 @@
 """
+    release!(x)
+
+Hand a device temporary back to the allocator now rather than after a garbage collection.
+
+The solver's vectors are 100 MB each on a large 3D problem and the step selection makes
+dozens of them per call. CUDA.jl only reclaims them when a collection runs, and it runs one
+— a full one when the first does not suffice — whenever an allocation fails against a full
+pool. Freeing a local at its last use keeps the pool from filling with garbage in the first
+place. Only ever called on temporaries this package allocated itself and holds the last
+reference to; a no-op for host arrays.
+"""
+release!(x::CuArray) = CUDA.unsafe_free!(x)
+release!(x) = nothing
+
+"""
     all_within_bounds(x, LB, UB, tol=0.0)
 
 Check if all elements of `x` are within the corresponding lower bounds `LB` and upper bounds `UB`, with a numerical tolerance `tol`.
@@ -111,6 +126,7 @@ function stepsize_to_bound_feasible_region(x::T, s::T, LB::T, UB::T) where {T<:A
     # Identify which boundaries are hit
     boundary_hit = (steps .== stepsize)
     boundary_hit = parent(boundary_hit)
+    release!(steps)
 
     return stepsize, boundary_hit
 end
@@ -234,8 +250,10 @@ end
 function build_steihaug_preconditioner(H⁻¹_approx, D)
     D⁻¹ = map(d -> iszero(d) ? zero(d) : inv(d), D)
     return function (y)
+        scaled = D⁻¹ .* y
         # The product is a fresh vector, so the outer scaling can go in place.
-        preconditioned = H⁻¹_approx * (D⁻¹ .* y)
+        preconditioned = H⁻¹_approx * scaled
+        preconditioned === scaled || release!(scaled)
         return preconditioned .*= D⁻¹
     end
 end
@@ -562,7 +580,12 @@ function compute_reflected_step(
 
     # Compute limits for the reflection step
     _, to_trust = stepsizes_to_bound_trust_region(boundary_step_hat, rf_hat, trust_radius)
-    to_feasible, _ = stepsize_to_bound_feasible_region(x_boundary, rf, LB, UB)
+    to_feasible, hit_after_reflection = stepsize_to_bound_feasible_region(x_boundary, rf, LB, UB)
+    release!(hit_after_reflection)
+    release!(boundary_hit)
+    release!(boundary_step)
+    release!(x_boundary)
+    release!(rf)
 
     # Find bounds on reflection step
     rf_steplength = min(to_trust, to_feasible)
@@ -601,10 +624,14 @@ function compute_reflected_step(
             rf_hat_result = @. boundary_step_hat + optimal_t * rf_hat
             rf_result = D .* rf_hat_result
             Ĥrf_hat_result = @. Ĥboundary_step_hat + optimal_t * Ĥrf_hat
+            release!(Ĥrf_hat)
+            release!(Ĥboundary_step_hat)
         end
     else
         @debug "Reflection step invalid: rf_steplength = $rf_steplength"
     end
+    release!(rf_hat)
+    release!(boundary_step_hat)
 
     return rf_result, rf_hat_result, rf_value, Ĥrf_hat_result
 end
@@ -643,9 +670,10 @@ function compute_interior_newton_step(
     LB::AbstractVector{T},
     UB::AbstractVector{T};
     Ĥgn_hat::AbstractVector{T}=Ĥ(gn_hat),
+    p_steplength::T=first(stepsize_to_bound_feasible_region(x, gn, LB, UB)),
 ) where {T<:Real}
-    # First find the step to the boundary, just as in the original implementation
-    p_steplength, _ = stepsize_to_bound_feasible_region(x, gn, LB, UB)
+    # `p_steplength` is the step to the boundary along `gn`; the reflected step computes
+    # the same one, so `choose_step` passes it along rather than paying for it twice.
 
     # Scale the Newton direction to reach the boundary, then apply theta to stay strictly
     # inside the feasible region — one scaling of each vector.
@@ -697,7 +725,9 @@ function compute_steepest_descent_step(
     # Calculate step limits
     sd_hat_norm = norm(sd_hat)
     to_trust = sd_hat_norm > 0 ? trust_radius / sd_hat_norm : convert(T, Inf)
-    to_feasible, _ = stepsize_to_bound_feasible_region(x, sd_dir, LB, UB)
+    to_feasible, hit = stepsize_to_bound_feasible_region(x, sd_dir, LB, UB)
+    release!(hit)
+    release!(sd_dir)
 
     # Determine maximum step length
     if to_feasible < to_trust
@@ -718,6 +748,8 @@ function compute_steepest_descent_step(
     step_hat = optimal_t * sd_hat
     step = D .* step_hat
     Ĥstep_hat = optimal_t * Ĥsd_hat
+    release!(sd_hat)
+    release!(Ĥsd_hat)
 
     return step, step_hat, step_value, Ĥstep_hat
 end
@@ -766,6 +798,10 @@ function choose_step(
         @debug "Choosing full Inexact Newton step"
         return newton_step, newton_step_hat, newton_value, Ĥnewton_step_hat, Ĥgn_hat
     end
+    # The infeasible placeholders are three fresh zero vectors that nothing reads.
+    release!(newton_step)
+    release!(newton_step_hat)
+    release!(Ĥnewton_step_hat)
 
     # Compute the three candidate steps. Every candidate is scored with the quadratic model,
     # and the Newton direction enters all of them, so its product is taken once here and
@@ -777,8 +813,10 @@ function choose_step(
         x, gn, gn_hat, ĝ, Ĥ, D, trust_radius, theta, LB, UB; Ĥgn_hat)
 
     # 2. Interior Newton step - Fixed: now passing all required arguments
+    p_steplength, hit = stepsize_to_bound_feasible_region(x, gn, LB, UB)
+    release!(hit)
     gn_step, gn_step_hat, gn_value, Ĥgn_step_hat = compute_interior_newton_step(
-        x, gn, gn_hat, ĝ, Ĥ, D, theta, LB, UB; Ĥgn_hat)
+        x, gn, gn_hat, ĝ, Ĥ, D, theta, LB, UB; Ĥgn_hat, p_steplength)
 
     # 3. Steepest descent step
     sd_step, sd_step_hat, sd_value, Ĥsd_step_hat = compute_steepest_descent_step(
@@ -789,6 +827,15 @@ function choose_step(
     min_value, idx = findmin(step_values)
 
     @debug "Step values - Newton: $(gn_value), Reflected: $(rf_value), Steepest Descent: $(sd_value)"
+
+    # The two candidates not taken are garbage from here on. The reflected step's vectors
+    # may still be the inputs themselves (its defaults), which the caller keeps.
+    candidates = ((gn_step, gn_step_hat, Ĥgn_step_hat), (rf_step, rf_step_hat, Ĥrf_step_hat),
+        (sd_step, sd_step_hat, Ĥsd_step_hat))
+    for (k, candidate) in enumerate(candidates), vector in candidate
+        k == idx && continue
+        vector === gn || vector === gn_hat || vector === Ĥgn_hat || release!(vector)
+    end
 
     if idx == 1
         @debug "Choosing scaled Inexact Newton step"
