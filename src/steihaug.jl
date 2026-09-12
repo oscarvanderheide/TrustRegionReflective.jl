@@ -269,7 +269,7 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
 
         # Prepare for next iteration. `Hd` and the previous preconditioned residual are done
         # with (with an identity preconditioner `Y` is `r` itself, which lives on).
-        release!(Hd)
+        Hd === d || release!(Hd)
         Y === r || Y === Y_new || release!(Y)
         r = r_new
         norm_r = norm_r_new

@@ -46,6 +46,13 @@ end
             @test norm(last(steps)) ≈ one(T) rtol=10eps(T)
             @test dot(g, last(steps)) < 0
         end
+        # An operator may legally return its input. Keep that search direction alive when
+        # a nontrivial preconditioner makes CG need another iteration.
+        g = device(T[1, 1])
+        P = x -> device(T[1, 2]) .* x
+        steps, _ = steihaug_store_steps(identity, g, T(10), P, 5, T(1e-6), zero(g))
+        @test length(steps) == 2
+        @test Array(last(steps)) ≈ T[-1, -1] rtol=10eps(T)
     end
 end
 
