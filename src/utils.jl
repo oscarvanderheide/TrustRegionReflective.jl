@@ -249,7 +249,14 @@ function build_steihaug_preconditioner(::Nothing, D)
 end
 
 function build_steihaug_preconditioner(H⁻¹_approx, D)
-    D⁻¹ = map(d -> iszero(d) ? zero(d) : inv(d), D)
+    # The scaled Hessian is `D H D + C`, and `D⁻¹ H⁻¹ D⁻¹` approximates its inverse only where
+    # the Coleman-Li term `C` is negligible. Close to a bound `D → 0` while `C = |g|` stays,
+    # so the true scaled curvature there is `C`, not `D² H`, and dividing by `D` twice would
+    # amplify exactly the components the scaling is meant to hold still — a preconditioned
+    # Steihaug then spends its iterations on near-bound unknowns and the rest barely move.
+    # Flooring `D` at one keeps those components inert: unbounded unknowns have `D = 1` and
+    # interior bounded ones more, so only the ones within a unit of their bound are touched.
+    D⁻¹ = map(d -> inv(max(d, one(d))), D)
     return function (y)
         scaled = D⁻¹ .* y
         # The product is a fresh vector, so the outer scaling can go in place.
@@ -810,6 +817,7 @@ function choose_step(
     UB::AbstractVector{T};
     Ĥgn_hat::AbstractVector{T}=Ĥ(gn_hat),
     quadratic_form=direction -> callable_hessian_quadratic_form(Ĥ, direction),
+    projected_newton_step::Bool=false,
 ) where {T<:Real}
     # First check if the full Newton step is feasible
     newton_feasible, newton_step, newton_step_hat, newton_value, gn_quadratic =
@@ -843,15 +851,23 @@ function choose_step(
     sd_step, sd_step_hat, sd_value, sd_quadratic = compute_steepest_descent_step(
         x, ĝ, Ĥ, D, trust_radius, theta, LB, UB; quadratic_form)
 
+    # 4. Projected Newton step, only when asked for: see `compute_projected_newton_step`.
+    pj_step, pj_step_hat, pj_value, pj_quadratic = if projected_newton_step
+        compute_projected_newton_step(x, gn, gn_hat, ĝ, theta, LB, UB; quadratic_form)
+    else
+        gn, gn_hat, convert(T, Inf), gn_quadratic
+    end
+
     # Select the step with the minimum value
-    step_values = [gn_value, rf_value, sd_value]
+    step_values = [gn_value, rf_value, sd_value, pj_value]
     min_value, idx = findmin(step_values)
 
-    @debug "Step values - Newton: $(gn_value), Reflected: $(rf_value), Steepest Descent: $(sd_value)"
+    @debug "Step values - Newton: $(gn_value), Reflected: $(rf_value), Steepest Descent: $(sd_value), Projected: $(pj_value)"
 
-    # The two candidates not taken are garbage from here on. The reflected step's vectors
+    # The candidates not taken are garbage from here on. The reflected step's vectors
     # may still be the inputs themselves (its defaults), which the caller keeps.
-    candidates = ((gn_step, gn_step_hat), (rf_step, rf_step_hat), (sd_step, sd_step_hat))
+    candidates = ((gn_step, gn_step_hat), (rf_step, rf_step_hat), (sd_step, sd_step_hat),
+        (pj_step, pj_step_hat))
     for (k, candidate) in enumerate(candidates), vector in candidate
         k == idx && continue
         vector === gn || vector === gn_hat || release!(vector)
@@ -863,10 +879,50 @@ function choose_step(
     elseif idx == 2
         @debug "Choosing Reflected Inexact Newton step"
         return rf_step, rf_step_hat, rf_value, rf_quadratic, gn_quadratic
-    else
+    elseif idx == 3
         @debug "Choosing Steepest Descent step"
         return sd_step, sd_step_hat, sd_value, sd_quadratic, gn_quadratic
+    else
+        @debug "Choosing Projected Inexact Newton step"
+        return pj_step, pj_step_hat, pj_value, pj_quadratic, gn_quadratic
     end
+end
+
+"""
+    compute_projected_newton_step(x, gn, gn_hat, ĝ, theta, LB, UB; quadratic_form)
+
+Cut back only the components of the inexact Newton step that would leave the box, to `theta`
+times their distance to the bound, and keep everyone else's full step.
+
+The interior Newton candidate scales the *whole* step by the distance to the bound of its
+single worst component, so with many bounded unknowns one unidentifiable one — a voxel with
+no signal whose T₁ wants to move by five log-units — shrinks the step of every well-determined
+unknown by the same factor, the model ratio is rated against the unshortened Steihaug step,
+and the trust radius collapses while the bulk of the solution barely moves. Clamping per
+component keeps the step inside the box and inside the trust region (every scaled component
+is no longer than the Steihaug one), at the cost of one quadratic form for its model value.
+Nothing lands exactly on a bound: `theta < 1` keeps the point strictly interior, as the other
+candidates do.
+"""
+function compute_projected_newton_step(
+    x::AbstractVector{T},
+    gn::AbstractVector{T},
+    gn_hat::AbstractVector{T},
+    ĝ::AbstractVector{T},
+    theta::T,
+    LB::AbstractVector{T},
+    UB::AbstractVector{T};
+    quadratic_form,
+) where {T<:Real}
+    # `LB - x ≤ 0 ≤ UB - x` at an interior point, so the clamp only ever shortens a component;
+    # an infinite bound leaves its side untouched.
+    step = @. clamp(gn, theta * (LB - x), theta * (UB - x))
+    # Shorten the scaled step by the same per-component factor rather than dividing by `D`,
+    # which is zero for a component sitting on its bound (where `gn` is zero as well).
+    step_hat = @. ifelse(gn == 0, zero(T), step / gn * gn_hat)
+    step_quadratic = quadratic_form(step_hat)
+    step_value = ĝ' * step_hat + (1 // 2) * step_quadratic
+    return step, step_hat, step_value, step_quadratic
 end
 
 """

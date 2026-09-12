@@ -32,6 +32,10 @@ historical behaviour of rating the Steihaug step instead, even when the bounds m
 take a reflected or shortened step: that step predicts at least as much reduction as the one
 taken, so the ratio is underestimated and the radius shrinks earlier than the model deserves.
 `true` matches scipy's `trf_bounds`, which rates the selected step.
+- `projected_newton_step::Bool`: Whether the step selection also considers the inexact Newton
+step with only its bound-violating components cut back to their bounds, next to the interior
+Newton step that is scaled as a whole by its worst component. Off by default; see
+`compute_projected_newton_step` for when it matters.
 """
 @kwdef struct TRFOptions{T<:Real}
     max_iter_trf::Int = 20
@@ -42,13 +46,23 @@ taken, so the ratio is underestimated and the radius shrinks earlier than the mo
     save_every_iter::Bool = false
     modified_reduction_for_ratio::Bool = false
     ratio_for_chosen_step::Bool = false
+    projected_newton_step::Bool = false
 end
 
 # The seven-argument positional form predates `ratio_for_chosen_step`.
 function TRFOptions(max_iter_trf::Int, max_iter_steihaug::Int, tol_steihaug::T, tol_convergence::T,
     init_scale_radius::T, save_every_iter::Bool, modified_reduction_for_ratio::Bool) where {T<:Real}
     return TRFOptions{T}(max_iter_trf, max_iter_steihaug, tol_steihaug, tol_convergence,
-        init_scale_radius, save_every_iter, modified_reduction_for_ratio, false)
+        init_scale_radius, save_every_iter, modified_reduction_for_ratio, false, false)
+end
+
+# The eight-argument positional form predates `projected_newton_step`.
+function TRFOptions(max_iter_trf::Int, max_iter_steihaug::Int, tol_steihaug::T, tol_convergence::T,
+    init_scale_radius::T, save_every_iter::Bool, modified_reduction_for_ratio::Bool,
+    ratio_for_chosen_step::Bool) where {T<:Real}
+    return TRFOptions{T}(max_iter_trf, max_iter_steihaug, tol_steihaug, tol_convergence,
+        init_scale_radius, save_every_iter, modified_reduction_for_ratio, ratio_for_chosen_step,
+        false)
 end
 
 """

@@ -74,6 +74,10 @@ end
     P_scaled = build_steihaug_preconditioner(H⁻¹_approx, D)
     @test P_scaled(y) ≈ [0.5, 0.25]
 
+    # Components close to a bound (D below one) are not amplified by the scaling.
+    P_near_bound = build_steihaug_preconditioner(LinearMap(x -> x, 4, 4), [0.0, 0.1, 1.0, 2.0])
+    @test P_near_bound([1.0, 1.0, 1.0, 1.0]) ≈ [1.0, 1.0, 1.0, 0.25]
+
 end
 
 @testset "positive_stepsize_to_bound_trust_region tests" begin
@@ -1214,6 +1218,45 @@ end
     else
         @info "CUDA not available, skipping CuArray tests."
     end
+
+    # Test case 5: one unidentifiable component wants to overshoot its bound by far. The
+    # interior candidate scales the whole Newton step by that component's distance to the
+    # bound, so the well-determined components crawl; the projected candidate cuts back only
+    # the offender and must be the one chosen when it is enabled.
+    x = [0.0, 0.0, 0.0]
+    gn = [1.0, 1.0, 50.0]
+    gn_hat = copy(gn)
+    Ĥ = make_hessian([1.0 0.0 0.0; 0.0 100.0 0.0; 0.0 0.0 1e-3])
+    ĝ = -[1.0, 100.0, 50e-3]
+    D = [1.0, 1.0, 1.0]
+    trust_radius = 100.0
+    theta = 0.95
+    LB = [-2.0, -2.0, -2.0]
+    UB = [2.0, 2.0, 2.0]
+    step_default, _, value_default = choose_step(x, Ĥ, ĝ, gn, gn_hat, D, trust_radius, theta, LB, UB)
+    # Neither the interior Newton step (scaled by 0.038) nor steepest descent reaches the
+    # well-determined components' Newton step of one.
+    @test step_default[1] < 0.5
+    step, step_hat, step_value, step_quadratic = choose_step(
+        x, Ĥ, ĝ, gn, gn_hat, D, trust_radius, theta, LB, UB; projected_newton_step=true)
+    @test step ≈ [1.0, 1.0, theta * 2.0]
+    @test step_hat ≈ step
+    @test all(x .+ step .< UB)
+    @test norm(step_hat) <= norm(gn_hat)
+    @test step_quadratic ≈ step_hat' * (Ĥ(step_hat))
+    @test step_value ≈ ĝ' * step_hat + step_quadratic / 2
+    @test step_value < value_default
+    # An infinite bound never clamps, and a component sitting on its bound (scaled to zero
+    # by Coleman-Li) stays put without producing NaN.
+    x = [0.0, 2.0, 0.0]
+    gn = [3.0, 0.0, 10.0]
+    gn_hat = [3.0, 0.0, 10.0]
+    D = [1.0, 0.0, 1.0]
+    Ĥ = make_hessian(Matrix(1.0I, 3, 3))
+    step, step_hat, = choose_step(x, Ĥ, -gn_hat, gn, gn_hat, D, 100.0, theta,
+        [-Inf, -2.0, -2.0], [Inf, 2.0, 1.0]; projected_newton_step=true)
+    @test step ≈ [3.0, 0.0, theta * 1.0]
+    @test all(isfinite, step_hat)
 end
 
 # Include our convergence tests

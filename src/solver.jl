@@ -138,7 +138,8 @@ function trust_region_reflective(
             @timeit to "Choose step" step, step_hat, step_value, step_quadratic,
                 steihaug_quadratic = choose_step(
                     x, H_scaled, ĝ, s, ŝ, D, Δ, theta, LB, UB;
-                    Ĥgn_hat=Ĥŝ, quadratic_form=H_scaled_quadratic)
+                    Ĥgn_hat=Ĥŝ, quadratic_form=H_scaled_quadratic,
+                    projected_newton_step=options.projected_newton_step)
             Ĥŝ === ŝ || release!(Ĥŝ)
             @timeit to "x_new" x_new = clamp.(x + step, LB, UB)
 
