@@ -98,21 +98,22 @@ function stepsize_to_bound_feasible_region(x::T, s::T, LB::T, UB::T) where {T<:A
     end
 
     # Special case: if s is all zeros, return Inf (no movement needed to reach boundary)
-    if all(s .== 0)
+    if all(iszero, s)
         boundary_hit = parent(s .!= s)  # all-false mask matching s's array type
         return convert(eltype(x), Inf), boundary_hit
     end
 
-    # Identify non-zero elements in s
-    non_zero = s .!= 0
-    non_zero = parent(non_zero)
-
-    # Initialize steps with Inf
+    # One fused broadcast rather than logical indexing. On a GPU, `steps[non_zero] = ...`
+    # materialises the index vector — `findall` over the mask, one Int64 per entry — and gathers
+    # a temporary for each of the six indexed reads, so at 4 × 10^7 unknowns that single line
+    # asked for roughly a gigabyte of scratch and was where a large solve ran out of memory.
+    #
+    # `ifelse` is a function, so both arms are evaluated and the division by a zero `s` still
+    # happens; its ±Inf (or NaN, when the bound is exactly at x) is discarded rather than
+    # propagated, which is why the result matches the indexed version entry for entry.
+    infinity = convert(eltype(x), Inf)
     steps = similar(x)
-    steps .= Inf
-
-    # Compute steps for non-zero elements
-    steps[non_zero] = max.((LB[non_zero] - x[non_zero]) ./ s[non_zero], (UB[non_zero] - x[non_zero]) ./ s[non_zero])
+    @. steps = ifelse(s == 0, infinity, max((LB - x) / s, (UB - x) / s))
 
     # Compute the minimum stepsize
     stepsize = minimum(steps)
@@ -342,6 +343,14 @@ function quadratic_value(g::T, s::T, Hs::AbstractVector{<:Real}) where {T<:Abstr
     return g' * s + (1 // 2) * (s' * Hs)
 end
 
+"""Evaluate `x' * H(x)` for a callable Hessian and release its temporary product."""
+function callable_hessian_quadratic_form(H, x)
+    Hx = H(x)
+    value = x' * Hx
+    Hx === x || release!(Hx)
+    return value
+end
+
 """
     build_quadratic_1d(
         H,
@@ -508,6 +517,7 @@ Compute and evaluate the full Inexact Newton step if feasible.
 - `step`: The Newton step if feasible, otherwise nothing.
 - `step_hat`: The scaled Newton step if feasible, otherwise nothing.
 - `step_value`: The quadratic value if feasible, otherwise nothing.
+- `step_quadratic`: The Hessian quadratic form at `step_hat`.
 """
 function compute_newton_step(
     x::AbstractVector{T},
@@ -519,12 +529,13 @@ function compute_newton_step(
     UB::AbstractVector{T};
     H_hat_gn_hat::AbstractVector{T}=H_hat(gn_hat),
 ) where {T<:Real}
+    gn_quadratic = gn_hat' * H_hat_gn_hat
     if all_within_bounds(x + gn, LB, UB)
-        step_value = quadratic_value(g_hat, gn_hat, H_hat_gn_hat)
+        step_value = g_hat' * gn_hat + (1 // 2) * gn_quadratic
         @debug "Full Inexact Newton step is feasible"
-        return true, gn, gn_hat, step_value, H_hat_gn_hat
+        return true, gn, gn_hat, step_value, gn_quadratic
     end
-    return false, zero(gn), zero(gn_hat), convert(T, Inf), zero(gn_hat)
+    return false, zero(gn), zero(gn_hat), convert(T, Inf), gn_quadratic
 end
 
 
@@ -549,6 +560,7 @@ Compute the Reflected Inexact Newton step.
 - `step`: The reflected step vector.
 - `step_hat`: The scaled reflected step vector.
 - `step_value`: The quadratic value at the reflected step.
+- `step_quadratic`: The Hessian quadratic form at `step_hat`.
 """
 function compute_reflected_step(
     x::AbstractVector{T},
@@ -562,6 +574,7 @@ function compute_reflected_step(
     LB::AbstractVector{T},
     UB::AbstractVector{T};
     Ĥgn_hat::AbstractVector{T}=Ĥ(gn_hat),
+    quadratic_form=direction -> callable_hessian_quadratic_form(Ĥ, direction),
 ) where {T<:Real}
     # Compute step to boundary
     p_steplength, boundary_hit = stepsize_to_bound_feasible_region(x, gn, LB, UB)
@@ -595,7 +608,8 @@ function compute_reflected_step(
     rf_value = convert(T, Inf)
     rf_result = gn  # Default value
     rf_hat_result = gn_hat  # Default value
-    Ĥrf_hat_result = Ĥgn_hat  # Matches the default step
+    gn_quadratic = gn_hat' * Ĥgn_hat
+    rf_quadratic_result = gn_quadratic  # Matches the default step
 
     # Calculate reflection step if possible
     if rf_steplength > zero(T)
@@ -611,21 +625,23 @@ function compute_reflected_step(
 
         # Check if reflection range is valid
         if rf_steplength_l <= rf_steplength_u
-            # Optimize along reflection direction. The boundary step is a multiple of the
-            # Newton direction, so its product comes for free; only the reflected direction
-            # needs one of its own.
-            Ĥrf_hat = Ĥ(rf_hat)
-            Ĥboundary_step_hat = p_steplength * Ĥgn_hat
-            a, b, c = build_quadratic_1d(ĝ, rf_hat, Ĥrf_hat, boundary_step_hat, Ĥboundary_step_hat)
+            # Optimize along the reflected line. Only its scalar curvature needs a new
+            # Hessian operation: the boundary point is a multiple of the Steihaug step, whose
+            # full product is already available, and supplies the cross term by a dot product.
+            rf_quadratic = quadratic_form(rf_hat)
+            cross = p_steplength * (rf_hat' * Ĥgn_hat)
+            boundary_quadratic = p_steplength^2 * gn_quadratic
+            a = (1 // 2) * rf_quadratic
+            b = ĝ' * rf_hat + cross
+            c = ĝ' * boundary_step_hat + (1 // 2) * boundary_quadratic
             @debug "Computing reflection step by minimizing quadratic"
             optimal_t, rf_value = minimize_quadratic_1d(a, b, rf_steplength_l, rf_steplength_u, c)
 
             # Compute resulting step vectors
             rf_hat_result = @. boundary_step_hat + optimal_t * rf_hat
             rf_result = D .* rf_hat_result
-            Ĥrf_hat_result = @. Ĥboundary_step_hat + optimal_t * Ĥrf_hat
-            release!(Ĥrf_hat)
-            release!(Ĥboundary_step_hat)
+            rf_quadratic_result = boundary_quadratic + 2optimal_t * cross +
+                optimal_t^2 * rf_quadratic
         end
     else
         @debug "Reflection step invalid: rf_steplength = $rf_steplength"
@@ -633,7 +649,7 @@ function compute_reflected_step(
     release!(rf_hat)
     release!(boundary_step_hat)
 
-    return rf_result, rf_hat_result, rf_value, Ĥrf_hat_result
+    return rf_result, rf_hat_result, rf_value, rf_quadratic_result
 end
 
 """
@@ -658,6 +674,7 @@ then scales back by theta to stay strictly inside.
 - `step`: The interior Newton step.
 - `step_hat`: The scaled interior Newton step.
 - `step_value`: The quadratic value at the interior Newton step.
+- `step_quadratic`: The Hessian quadratic form at `step_hat`.
 """
 function compute_interior_newton_step(
     x::AbstractVector{T},
@@ -680,12 +697,12 @@ function compute_interior_newton_step(
     scale = theta * p_steplength
     step = scale * gn
     step_hat = scale * gn_hat
-    Ĥstep_hat = scale * Ĥgn_hat
+    step_quadratic = scale^2 * (gn_hat' * Ĥgn_hat)
 
     @debug "Computing interior Newton step value (from boundary step scaled by theta)"
-    step_value = quadratic_value(ĝ, step_hat, Ĥstep_hat)
+    step_value = ĝ' * step_hat + (1 // 2) * step_quadratic
 
-    return step, step_hat, step_value, Ĥstep_hat
+    return step, step_hat, step_value, step_quadratic
 end
 
 """
@@ -707,6 +724,7 @@ Compute the steepest descent step.
 - `step`: The steepest descent step.
 - `step_hat`: The scaled steepest descent step.
 - `step_value`: The quadratic value at the steepest descent step.
+- `step_quadratic`: The Hessian quadratic form at `step_hat`.
 """
 function compute_steepest_descent_step(
     x::AbstractVector{T},
@@ -716,7 +734,8 @@ function compute_steepest_descent_step(
     trust_radius::T,
     theta::T,
     LB::AbstractVector{T},
-    UB::AbstractVector{T}
+    UB::AbstractVector{T};
+    quadratic_form=direction -> callable_hessian_quadratic_form(Ĥ, direction),
 ) where {T<:Real}
     # Steepest descent direction
     sd_hat = -ĝ
@@ -738,8 +757,8 @@ function compute_steepest_descent_step(
 
     # Optimize along steepest descent direction. The line starts at the origin, so the
     # quadratic has no constant or cross term and needs only the one product.
-    Ĥsd_hat = Ĥ(sd_hat)
-    a = (1 // 2) * sd_hat' * Ĥsd_hat
+    sd_quadratic = quadratic_form(sd_hat)
+    a = (1 // 2) * sd_quadratic
     b = ĝ' * sd_hat
     @debug "Computing steepest descent step by minimizing quadratic"
     optimal_t, step_value = minimize_quadratic_1d(a, b, zero(T), sd_steplength_max, zero(T))
@@ -747,11 +766,10 @@ function compute_steepest_descent_step(
     # Compute resulting step vectors
     step_hat = optimal_t * sd_hat
     step = D .* step_hat
-    Ĥstep_hat = optimal_t * Ĥsd_hat
+    step_quadratic = optimal_t^2 * sd_quadratic
     release!(sd_hat)
-    release!(Ĥsd_hat)
 
-    return step, step_hat, step_value, Ĥstep_hat
+    return step, step_hat, step_value, step_quadratic
 end
 
 """
@@ -776,6 +794,8 @@ Selects the step that minimizes the quadratic approximation while respecting tru
 - `step`: The chosen step.
 - `step_hat`: The chosen step in the scaled space.
 - `step_value`: The value of the quadratic approximation at the chosen step.
+- `step_quadratic`: The Hessian quadratic form at the chosen step.
+- `newton_quadratic`: The Hessian quadratic form at the input Steihaug step.
 """
 function choose_step(
     x::AbstractVector{T},
@@ -789,19 +809,19 @@ function choose_step(
     LB::AbstractVector{T},
     UB::AbstractVector{T};
     Ĥgn_hat::AbstractVector{T}=Ĥ(gn_hat),
+    quadratic_form=direction -> callable_hessian_quadratic_form(Ĥ, direction),
 ) where {T<:Real}
     # First check if the full Newton step is feasible
-    newton_feasible, newton_step, newton_step_hat, newton_value, Ĥnewton_step_hat =
+    newton_feasible, newton_step, newton_step_hat, newton_value, gn_quadratic =
         compute_newton_step(x, gn, gn_hat, ĝ, Ĥ, LB, UB; H_hat_gn_hat=Ĥgn_hat)
 
     if newton_feasible
         @debug "Choosing full Inexact Newton step"
-        return newton_step, newton_step_hat, newton_value, Ĥnewton_step_hat, Ĥgn_hat
+        return newton_step, newton_step_hat, newton_value, gn_quadratic, gn_quadratic
     end
     # The infeasible placeholders are three fresh zero vectors that nothing reads.
     release!(newton_step)
     release!(newton_step_hat)
-    release!(Ĥnewton_step_hat)
 
     # Compute the three candidate steps. Every candidate is scored with the quadratic model,
     # and the Newton direction enters all of them, so its product is taken once here and
@@ -809,18 +829,19 @@ function choose_step(
     @debug "Computing candidate steps"
 
     # 1. Reflected Newton step
-    rf_step, rf_step_hat, rf_value, Ĥrf_step_hat = compute_reflected_step(
-        x, gn, gn_hat, ĝ, Ĥ, D, trust_radius, theta, LB, UB; Ĥgn_hat)
+    rf_step, rf_step_hat, rf_value, rf_quadratic = compute_reflected_step(
+        x, gn, gn_hat, ĝ, Ĥ, D, trust_radius, theta, LB, UB;
+        Ĥgn_hat, quadratic_form)
 
     # 2. Interior Newton step - Fixed: now passing all required arguments
     p_steplength, hit = stepsize_to_bound_feasible_region(x, gn, LB, UB)
     release!(hit)
-    gn_step, gn_step_hat, gn_value, Ĥgn_step_hat = compute_interior_newton_step(
+    gn_step, gn_step_hat, gn_value, gn_step_quadratic = compute_interior_newton_step(
         x, gn, gn_hat, ĝ, Ĥ, D, theta, LB, UB; Ĥgn_hat, p_steplength)
 
     # 3. Steepest descent step
-    sd_step, sd_step_hat, sd_value, Ĥsd_step_hat = compute_steepest_descent_step(
-        x, ĝ, Ĥ, D, trust_radius, theta, LB, UB)
+    sd_step, sd_step_hat, sd_value, sd_quadratic = compute_steepest_descent_step(
+        x, ĝ, Ĥ, D, trust_radius, theta, LB, UB; quadratic_form)
 
     # Select the step with the minimum value
     step_values = [gn_value, rf_value, sd_value]
@@ -830,22 +851,21 @@ function choose_step(
 
     # The two candidates not taken are garbage from here on. The reflected step's vectors
     # may still be the inputs themselves (its defaults), which the caller keeps.
-    candidates = ((gn_step, gn_step_hat, Ĥgn_step_hat), (rf_step, rf_step_hat, Ĥrf_step_hat),
-        (sd_step, sd_step_hat, Ĥsd_step_hat))
+    candidates = ((gn_step, gn_step_hat), (rf_step, rf_step_hat), (sd_step, sd_step_hat))
     for (k, candidate) in enumerate(candidates), vector in candidate
         k == idx && continue
-        vector === gn || vector === gn_hat || vector === Ĥgn_hat || release!(vector)
+        vector === gn || vector === gn_hat || release!(vector)
     end
 
     if idx == 1
         @debug "Choosing scaled Inexact Newton step"
-        return gn_step, gn_step_hat, gn_value, Ĥgn_step_hat, Ĥgn_hat
+        return gn_step, gn_step_hat, gn_value, gn_step_quadratic, gn_quadratic
     elseif idx == 2
         @debug "Choosing Reflected Inexact Newton step"
-        return rf_step, rf_step_hat, rf_value, Ĥrf_step_hat, Ĥgn_hat
+        return rf_step, rf_step_hat, rf_value, rf_quadratic, gn_quadratic
     else
         @debug "Choosing Steepest Descent step"
-        return sd_step, sd_step_hat, sd_value, Ĥsd_step_hat, Ĥgn_hat
+        return sd_step, sd_step_hat, sd_value, sd_quadratic, gn_quadratic
     end
 end
 

@@ -69,10 +69,39 @@ mutable struct SolverState
     t
 end
 
+"""
+    HessianOperator(multiply, quadratic_form)
+
+Matrix-free Hessian with separate full-product and scalar-quadratic operations. The scalar
+operation may evaluate `x' * H * x` without forming `H * x`; the generic solver falls back to
+a full product for Hessians that do not provide one.
+"""
+struct HessianOperator{M,Q}
+    multiply::M
+    quadratic_form::Q
+end
+
+"""Apply the full matrix-free Hessian product."""
+Base.:*(H::HessianOperator, x) = H.multiply(x)
+
+"""Apply the full matrix-free Hessian product through the callable interface."""
+(H::HessianOperator)(x) = H.multiply(x)
+
+"""Evaluate the Hessian quadratic form without requiring a full Hessian product."""
+hessian_quadratic_form(H::HessianOperator, x) = H.quadratic_form(x)
+
+"""Evaluate `x' * H * x` through a full Hessian product when no shortcut is available."""
+function hessian_quadratic_form(H, x)
+    Hx = H * x
+    value = x' * Hx
+    Hx === x || release!(Hx)
+    return value
+end
+
 include("utils.jl")
 include("solver.jl")
 include("steihaug.jl")
 
-export trust_region_reflective, TRFOptions
+export trust_region_reflective, TRFOptions, HessianOperator, hessian_quadratic_form
 
 end # module

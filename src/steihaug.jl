@@ -130,10 +130,27 @@ This function implements the Steihaug conjugate gradient (CG) method for solving
 
 # Output
 - `steps`: Array of intermediate solutions obtained during the Steihaug CG iterations.
+- `step_norms`: Norm of each stored step.
 
 The function follows Algorithm 7.2 of Nocedal & Wright.
 """
 function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
+    return _steihaug_store_steps(H, g, Δ, P, maxit, tol, z0, Val(false))
+end
+
+"""
+Run Steihaug CG and also return the Hessian applied to its final stored step.
+
+The product is accumulated from the search-direction products already calculated by CG,
+so callers can score or transform the final step without another Hessian application.
+"""
+function steihaug_store_steps_with_hessian(H, g, Δ, P, maxit, tol, z0)
+    return _steihaug_store_steps(H, g, Δ, P, maxit, tol, z0, Val(true))
+end
+
+"""Implement Steihaug CG with a compile-time choice of whether to accumulate `H * step`."""
+function _steihaug_store_steps(H, g, Δ, P, maxit, tol, z0,
+    ::Val{return_hessian_step}) where {return_hessian_step}
 
     # This implementation is really just a copy-paste of Algorithm 7.2
     # of Nocedal & Wright
@@ -162,6 +179,8 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
     z = zero(g)
     r = copy(g)
     scratch = similar(g)
+    Hz = return_hessian_step ? zero(g) : z0
+    Hstep = Hz
 
     Y = P(r)
     d = -Y
@@ -177,7 +196,7 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
         @info "        Nothing to gain, residual is already small enough from the start"
         push!(steps, z)
         push!(step_norms, zero(eltype(g)))
-        return steps, step_norms
+        return return_hessian_step ? (steps, step_norms, Hstep) : (steps, step_norms)
     end
 
     iter = 1
@@ -215,6 +234,11 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
             @info "        Direction of negative curvature encountered: should not occur because of Gauss-Newton method?"
             τ = positive_stepsize_to_bound_trust_region(z, d, Δ)
             step = z + τ * d
+            if return_hessian_step
+                Hstep = τ * Hd
+                Hstep .+= Hz
+                release!(Hz)
+            end
             push!(steps, step)
             push!(step_norms, norm(step))
             break
@@ -230,6 +254,11 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
             @info "        Fell out of trust radius after iteration $(iter)"
             τ = positive_stepsize_to_bound_trust_region(z, d, Δ)
             step = z + τ * d
+            if return_hessian_step
+                Hstep = τ * Hd
+                Hstep .+= Hz
+                release!(Hz)
+            end
             push!(steps, step)
             push!(step_norms, norm(step))
             break
@@ -238,6 +267,11 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
         # The guard below wants `Y' * r` and ‖Y‖ from before this update (with an identity
         # preconditioner `Y` *is* `r`), so both are taken first. The update itself is in
         # place: the previous residual is not needed afterwards.
+        if return_hessian_step
+            scratch .= α .* Hd
+            Hz .+= scratch
+            Hstep = Hz
+        end
         Yr = Y' * r
         norm_Y = norm(Y)
         scratch .= α .* Hd
@@ -289,5 +323,5 @@ function steihaug_store_steps(H, g, Δ, P, maxit, tol, z0)
         end
     end
 
-    return steps, step_norms
+    return return_hessian_step ? (steps, step_norms, Hstep) : (steps, step_norms)
 end

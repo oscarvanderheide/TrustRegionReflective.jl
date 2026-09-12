@@ -88,6 +88,9 @@ const TRF = TrustRegionReflective
             steps, step_norms = @inferred TRF.steihaug_store_steps(H, g, trust_radius, P, 10, T(1e-6), z0)
             @test eltype(steps) == Vector{T}
             @test eltype(step_norms) == T
+            steps, step_norms, Hstep = @inferred TRF.steihaug_store_steps_with_hessian(
+                H, g, trust_radius, P, 10, T(1e-6), z0)
+            @test Hstep ≈ H * steps[end]
         end
 
         @testset "compute_newton_step" begin
@@ -197,6 +200,9 @@ const TRF = TrustRegionReflective
                 steps, step_norms = @inferred TRF.steihaug_store_steps(H, g, trust_radius, identity, 10, T(1e-6), z0)
                 @test first(steps) isa CuArray{T}
                 @test eltype(step_norms) == T
+                steps, step_norms, Hstep = @inferred TRF.steihaug_store_steps_with_hessian(
+                    H, g, trust_radius, identity, 10, T(1e-6), z0)
+                @test Hstep ≈ H * steps[end]
             end
         end
     else

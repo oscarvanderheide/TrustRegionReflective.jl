@@ -88,6 +88,15 @@ function trust_region_reflective(
             release!(Hx)
             return scaled
         end
+        H_scaled_quadratic = function (direction)
+            physical_direction = D .* direction
+            value = hessian_quadratic_form(H, physical_direction)
+            release!(physical_direction)
+            correction = C .* direction
+            value += direction' * correction
+            release!(correction)
+            return value
+        end
         P = build_steihaug_preconditioner(H⁻¹_approx, D)
 
         step_accepted = false
@@ -98,6 +107,7 @@ function trust_region_reflective(
         # inside the inner loop. The type matches the return value of steihaug_store_steps.
         steps = Vector{typeof(ĝ)}()
         step_norms = Vector{eltype(ĝ)}()
+        Ĥŝ = ĝ
 
         while !step_accepted
 
@@ -105,10 +115,13 @@ function trust_region_reflective(
             z0 = zero(ĝ)
             if perform_steihaug
 
-                @timeit to "Steihaug" steps, step_norms = steihaug_store_steps(H_scaled, ĝ, Δ, P, options.max_iter_steihaug, options.tol_steihaug, z0)
+                @timeit to "Steihaug" steps, step_norms, Ĥŝ = steihaug_store_steps_with_hessian(
+                    H_scaled, ĝ, Δ, P, options.max_iter_steihaug,
+                    options.tol_steihaug, z0)
                 ŝ = steps[end]
             else
                 ŝ = steps[sh_iter]
+                Ĥŝ = H_scaled(ŝ)
             end
 
             s = D .* ŝ
@@ -119,10 +132,14 @@ function trust_region_reflective(
             theta = (isnan(vg_norm) ? 0.995 : max(0.995, 1 - vg_norm)) |> eltype(x)
             @info "Choose step"
 
-            # The step selection returns the scaled Hessian applied to the Steihaug step along
-            # with the step it chose, so the predicted reduction below needs no product of its
-            # own: with `s = D .* ŝ` and `Ĥ ŝ = D .* (H * s) + C .* ŝ`, `s' * H * s = ŝ' * (Ĥ ŝ - C .* ŝ)`.
-            @timeit to "Choose step" step, step_hat, step_value, Ĥstep_hat, Ĥŝ = choose_step(x, H_scaled, ĝ, s, ŝ, D, Δ, theta, LB, UB)
+            # Steihaug accumulates the scaled Hessian product alongside its final iterate.
+            # Candidate selection uses that product for the Newton/reflection cross term and
+            # asks the Hessian only for scalar quadratic forms of the other directions.
+            @timeit to "Choose step" step, step_hat, step_value, step_quadratic,
+                steihaug_quadratic = choose_step(
+                    x, H_scaled, ĝ, s, ŝ, D, Δ, theta, LB, UB;
+                    Ĥgn_hat=Ĥŝ, quadratic_form=H_scaled_quadratic)
+            Ĥŝ === ŝ || release!(Ĥŝ)
             @timeit to "x_new" x_new = clamp.(x + step, LB, UB)
 
             # Once the proposed update rounds to the current parameters, reducing the
@@ -145,9 +162,11 @@ function trust_region_reflective(
             # The step the model is held to account for: the one actually taken, or — the
             # historical default — the Steihaug step it was derived from, which predicts more
             # than a reflected or shortened step can deliver. See `ratio_for_chosen_step`.
-            rated, rated_hat, Ĥrated_hat = options.ratio_for_chosen_step ?
-                (step, step_hat, Ĥstep_hat) : (s, ŝ, Ĥŝ)
-            sHs = rated_hat' * (Ĥrated_hat .- C .* rated_hat)
+            rated, rated_hat, rated_quadratic = options.ratio_for_chosen_step ?
+                (step, step_hat, step_quadratic) : (s, ŝ, steihaug_quadratic)
+            correction = C .* rated_hat
+            sHs = rated_quadratic - rated_hat' * correction
+            release!(correction)
             ratio = _calculate_ratio(actual_reduction, g, H, rated, rated_hat, C, options.modified_reduction_for_ratio, to; sHs)
 
             # Determine whether to accept the step
