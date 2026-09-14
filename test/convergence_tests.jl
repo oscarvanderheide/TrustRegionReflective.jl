@@ -59,6 +59,36 @@ using TimerOutputs
         @test isapprox(quad_objective(result, "f"), 0.0, atol=1e-10)
     end
 
+    @testset "Warm-started trust radius" begin
+        # A quadratic whose Newton step is far longer than a small trust radius, so the
+        # accepted step is confined by the radius. The radius after the accepted step is
+        # reported on the state, and `initial_radius` continues a new solve from it.
+        function quad_objective(x, mode)
+            residuals = x - [20.0, 30.0]
+            f = sum(residuals.^2)
+            mode == "fr" && return f, residuals
+            g = 2.0 * residuals
+            mode == "frg" && return f, residuals, g
+            return f, residuals, g, LinearMap(x -> 2.0 * x, 2, 2), nothing
+        end
+        x0 = [1.0, 1.0]
+        LB, UB = unconstrained_bounds(2)
+        radii = Float64[]
+        record(iter, state) = push!(radii, state.Δ)
+
+        default = TRFOptions{Float64}(max_iter_trf=1)
+        result = trust_region_reflective(quad_objective, x0, LB, UB, record, to, default)
+        @test length(radii) == 1 && radii[1] > 0
+        @test norm(result - x0) <= 2 * default.init_scale_radius * norm(x0) * (1 + 1e-8)
+
+        warm = TRFOptions{Float64}(max_iter_trf=1, initial_radius=0.01)
+        result = trust_region_reflective(quad_objective, x0, LB, UB, record, to, warm)
+        @test norm(result - x0) <= 0.01 * (1 + 1e-8)
+        @test norm(result - x0) > 0.005
+        # The step hit the boundary with an excellent ratio, so the radius grew from 0.01.
+        @test radii[2] > 0.01
+    end
+
     @testset "Rosenbrock Function - Unconstrained" begin
         # Minimization of Rosenbrock function f(x,y) = 100(y - x²)² + (1 - x)²
         # Global minimum at x = [1, 1] with f(x) = 0

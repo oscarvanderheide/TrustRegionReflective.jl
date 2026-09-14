@@ -36,6 +36,12 @@ taken, so the ratio is underestimated and the radius shrinks earlier than the mo
 step with only its bound-violating components cut back to their bounds, next to the interior
 Newton step that is scaled as a whole by its worst component. Off by default; see
 `compute_projected_newton_step` for when it matters.
+- `initial_radius::T`: An explicit initial trust radius. Zero (the default) keeps the usual
+`init_scale_radius * norm(x0)`. A positive value lets a caller that drives the solver one
+iteration at a time — an outer loop that changes the objective between iterations — continue
+from the radius `SolverState.Δ` reported after the previous accepted step, instead of paying
+for the rejected trial steps a reset radius would cause. The force-accept limit stays derived
+from the default radius so it does not shrink with the warm start.
 """
 @kwdef struct TRFOptions{T<:Real}
     max_iter_trf::Int = 20
@@ -47,6 +53,7 @@ Newton step that is scaled as a whole by its worst component. Off by default; se
     modified_reduction_for_ratio::Bool = false
     ratio_for_chosen_step::Bool = false
     projected_newton_step::Bool = false
+    initial_radius::T = 0
 end
 
 # The seven-argument positional form predates `ratio_for_chosen_step`.
@@ -75,13 +82,17 @@ Represents the state of the optimization algorithm at a given iteration.
 - `f`: History of objective function values (stored as a vector).
 - `r`: History of residual vectors (stored as columns in a matrix).
 - `t`: History of elapsed times (stored as a vector).
+- `Δ`: The trust radius after the most recent accepted step, for warm-starting a new solve
+  through `TRFOptions.initial_radius`.
 """
 mutable struct SolverState
     x
     f
     r
     t
+    Δ
 end
+SolverState(x, f, r, t) = SolverState(x, f, r, t, nothing)
 
 """
     HessianOperator(multiply, quadratic_form)

@@ -29,6 +29,9 @@ function trust_region_reflective(
     # Set initial trust radius with the guaranteed non-zero norm
     Δ = options.init_scale_radius * Δ |> eltype(x)
     Δ_limit = Δ * 1E-10 |> eltype(x)
+    if options.initial_radius > 0
+        Δ = options.initial_radius |> eltype(x)
+    end
 
     iter = 1
     converged = false
@@ -189,6 +192,7 @@ function trust_region_reflective(
                     state.f = vcat(state.f, f)
                     state.r = hcat(state.r, r)
                     state.t = vcat(state.t, t)
+                    state.Δ = Δ
                 end
 
                 perform_steihaug = true
