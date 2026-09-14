@@ -270,3 +270,18 @@ using TimerOutputs
         end
     end
 end
+@testset "TRFOptions positional compatibility" begin
+    seven = TRFOptions(20, 30, 1f-5, 2f-5, 0.1f0, false, true)
+    eight = TRFOptions(20, 30, 1f-5, 2f-5, 0.1f0, false, true, true)
+    nine = TRFOptions(20, 30, 1f-5, 2f-5, 0.1f0, false, true, true, true)
+
+    @test seven.ratio_for_chosen_step == false
+    @test seven.projected_newton_step == false
+    @test seven.initial_radius == 0f0
+    @test eight.ratio_for_chosen_step == true
+    @test eight.projected_newton_step == false
+    @test eight.initial_radius == 0f0
+    @test nine.ratio_for_chosen_step == true
+    @test nine.projected_newton_step == true
+    @test nine.initial_radius == 0f0
+end

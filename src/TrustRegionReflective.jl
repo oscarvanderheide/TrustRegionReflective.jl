@@ -60,7 +60,7 @@ end
 function TRFOptions(max_iter_trf::Int, max_iter_steihaug::Int, tol_steihaug::T, tol_convergence::T,
     init_scale_radius::T, save_every_iter::Bool, modified_reduction_for_ratio::Bool) where {T<:Real}
     return TRFOptions{T}(max_iter_trf, max_iter_steihaug, tol_steihaug, tol_convergence,
-        init_scale_radius, save_every_iter, modified_reduction_for_ratio, false, false)
+        init_scale_radius, save_every_iter, modified_reduction_for_ratio, false, false, zero(T))
 end
 
 # The eight-argument positional form predates `projected_newton_step`.
@@ -69,7 +69,16 @@ function TRFOptions(max_iter_trf::Int, max_iter_steihaug::Int, tol_steihaug::T, 
     ratio_for_chosen_step::Bool) where {T<:Real}
     return TRFOptions{T}(max_iter_trf, max_iter_steihaug, tol_steihaug, tol_convergence,
         init_scale_radius, save_every_iter, modified_reduction_for_ratio, ratio_for_chosen_step,
-        false)
+        false, zero(T))
+end
+
+# The nine-argument positional form predates `initial_radius`.
+function TRFOptions(max_iter_trf::Int, max_iter_steihaug::Int, tol_steihaug::T, tol_convergence::T,
+    init_scale_radius::T, save_every_iter::Bool, modified_reduction_for_ratio::Bool,
+    ratio_for_chosen_step::Bool, projected_newton_step::Bool) where {T<:Real}
+    return TRFOptions{T}(max_iter_trf, max_iter_steihaug, tol_steihaug, tol_convergence,
+        init_scale_radius, save_every_iter, modified_reduction_for_ratio, ratio_for_chosen_step,
+        projected_newton_step, zero(T))
 end
 
 """
